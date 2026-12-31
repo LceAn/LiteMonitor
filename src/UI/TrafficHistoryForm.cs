@@ -1,23 +1,28 @@
-using System.Globalization;
-using System.Reflection; // 用于给 DataGridView 开缓冲
+using System.ComponentModel;
 using LiteMonitor.src.Core;
 
 namespace LiteMonitor
 {
-    public enum HistoryViewMode { Daily, Weekly, Monthly, Quarterly, Yearly }
-
     public class TrafficHistoryForm : Form
     {
         private readonly Settings _cfg;
         private readonly System.Windows.Forms.Timer _timer;
 
-        private Label _lblSessionUp, _lblSessionDown;
-        private Label _lblTodayUp, _lblTodayDown;
-        private Label _lblListSummary;
-        private DataGridView _grid;
+        private Label _lblSessionUp = null!, _lblSessionDown = null!;
+        private Label _lblTodayUp = null!, _lblTodayDown = null!;
+        private Label _lblListSummary = null!;
+        private DataGridView _grid = null!;
         private Dictionary<HistoryViewMode, Button> _viewButtons = new Dictionary<HistoryViewMode, Button>();
 
         private HistoryViewMode _currentMode = HistoryViewMode.Daily;
+        private readonly Dictionary<int, Button> _ranges = new();
+        private int _days;
+        private DateTime _displayDate;
+        private long _displayVersion;
+        private decimal _peak;
+        private Button _export = null!;
+        private Label _detail = null!;
+        private int _ticks;
 
         private float _scale = 1.0f;
 
@@ -81,7 +86,7 @@ namespace LiteMonitor
 
             // 【修改点 2】在 InitializeUI 前后加上挂起和恢复布局
             // 这会让系统知道：“我还没摆好控件，先别画，等我摆完了再一次性画出来”
-            this.SuspendLayout(); 
+            this.SuspendLayout();
             InitializeUI();
             this.ResumeLayout(true); // 参数 true 也就是立即执行布局逻辑
 
@@ -122,7 +127,7 @@ namespace LiteMonitor
             this.Controls.Add(pnlDash);
 
             // === 2. 视图切换栏 ===
-            var pnlTool = new Panel { Dock = DockStyle.Top, Height = S(55), BackColor = C_Back };
+            var pnlTool = new Panel { Dock = DockStyle.Top, Height = S(103), BackColor = C_Back };
             pnlTool.Controls.Add(new Label
             {
                 Text = "统计维度 (View):",
@@ -132,12 +137,36 @@ namespace LiteMonitor
                 Font = new Font("Microsoft YaHei UI", 9)
             });
 
-            int btnX = S(140);
+            int btnX = 140;
             _viewButtons.Add(HistoryViewMode.Daily, CreateBtn(pnlTool, "日报 (Day)", ref btnX));
             _viewButtons.Add(HistoryViewMode.Weekly, CreateBtn(pnlTool, "周报 (Week)", ref btnX));
             _viewButtons.Add(HistoryViewMode.Monthly, CreateBtn(pnlTool, "月报 (Month)", ref btnX));
             _viewButtons.Add(HistoryViewMode.Quarterly, CreateBtn(pnlTool, "季报 (Quarter)", ref btnX));
             _viewButtons.Add(HistoryViewMode.Yearly, CreateBtn(pnlTool, "年报 (Year)", ref btnX));
+            _export = MakeButton(pnlTool, "导出 CSV", 671, 12, 125);
+            _export.FlatAppearance.BorderSize = 1;
+            _export.FlatAppearance.BorderColor = C_Up;
+            _export.ForeColor = C_Up;
+            _export.Click += (_, _) => ExportView();
+
+            pnlTool.Controls.Add(new Label
+            {
+                Text = "范围 (Range)", ForeColor = C_TextDim, Location = new Point(S(20), S(62)), AutoSize = true
+            });
+            int left = 140;
+            foreach (int days in new[] { 0, 7, 30, 90 })
+            {
+                var button = MakeButton(pnlTool, days == 0 ? "全部" : $"近 {days} 天", left, 56, 77);
+                button.Click += (_, _) => { _days = days; SwitchView(_currentMode); };
+                _ranges.Add(days, button);
+                left += 82;
+            }
+            _detail = new Label
+            {
+                ForeColor = C_TextDim, Size = new Size(S(322), S(31)), Location = new Point(S(474), S(56)),
+                AutoEllipsis = true, TextAlign = ContentAlignment.MiddleRight
+            };
+            pnlTool.Controls.Add(_detail);
             this.Controls.Add(pnlTool);
 
             // === 3. 底部汇总栏 ===
@@ -188,7 +217,6 @@ namespace LiteMonitor
             _grid.RowTemplate.Height = S(36);
 
             // 添加列，并显式指定 SortMode 为 Automatic
-            // Tag结构: [0]=Total, [1]=Max, [2]=Up, [3]=Down
             var colDate = new DataGridViewTextBoxColumn { Name = "Date", HeaderText = "时间段 (Period)", FillWeight = 90, SortMode = DataGridViewColumnSortMode.Automatic };
             colDate.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
             _grid.Columns.Add(colDate);
@@ -213,45 +241,19 @@ namespace LiteMonitor
             _grid.BringToFront();
         }
 
-        // ★★★ 新增：自定义排序方法 ★★★
-        private void Grid_SortCompare(object sender, DataGridViewSortCompareEventArgs e)
+        private void Grid_SortCompare(object? sender, DataGridViewSortCompareEventArgs e)
         {
-            // 1. 获取两行的 Tag 数据 (long数组)
-            // Tag: [0]=Total, [1]=Max, [2]=Up, [3]=Down
-            var tag1 = _grid.Rows[e.RowIndex1].Tag as long[];
-            var tag2 = _grid.Rows[e.RowIndex2].Tag as long[];
-
-            if (tag1 == null || tag2 == null)
+            if (_grid.Rows[e.RowIndex1].Tag is not TrafficPeriod a ||
+                _grid.Rows[e.RowIndex2].Tag is not TrafficPeriod b) return;
+            e.SortResult = e.Column.Name switch
             {
-                e.Handled = false;
-                return;
-            }
-
-            long val1 = 0, val2 = 0;
-
-            // 2. 根据点击的列名，决定比较哪个数值
-            switch (e.Column.Name)
-            {
-                case "Up":
-                    val1 = tag1[2]; val2 = tag2[2];
-                    break;
-                case "Down":
-                    val1 = tag1[3]; val2 = tag2[3];
-                    break;
-                case "Total":
-                case "Chart": // 点击图表列也按总流量排序
-                    val1 = tag1[0]; val2 = tag2[0];
-                    break;
-                default:
-                    // 对于 "Date" 列，直接使用默认的字符串排序即可 (yyyy-MM-dd 本身就是可排序的)
-                    // 如果您希望周报/季报也完美排序，建议保持默认字符序，通常也是对的
-                    e.Handled = false;
-                    return;
-            }
-
-            // 3. 执行数字比较
-            e.SortResult = val1.CompareTo(val2);
-            e.Handled = true; // 告诉系统：我排完了，你别管了
+                "Up" => a.Upload.CompareTo(b.Upload),
+                "Down" => a.Download.CompareTo(b.Download),
+                "Date" => a.LastDay.CompareTo(b.LastDay),
+                _ => a.Total.CompareTo(b.Total)
+            };
+            if (e.SortResult == 0) e.SortResult = a.LastDay.CompareTo(b.LastDay);
+            e.Handled = true;
         }
 
         private void CreateDirectDash(Panel p, int startX, string title, out Label lblUp, out Label lblDown)
@@ -267,24 +269,26 @@ namespace LiteMonitor
             p.Controls.Add(new Label { Text = "↓ 下载 (Download)", ForeColor = C_Down, Location = new Point(downX + S(2), S(85)), AutoSize = true, Font = new Font("Microsoft YaHei UI", 8) });
         }
 
-        private Button CreateBtn(Panel p, string txt, ref int x)
+        private Button MakeButton(Panel parent, string text, int left, int top, int width)
         {
-            var btn = new Button
+            var button = new Button
             {
-                Text = txt,
-                Location = new Point(x, S(12)),
-                Size = new Size(S(100), S(30)),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = C_Back,
-                ForeColor = C_TextDim,
-                Cursor = Cursors.Hand,
-                Font = new Font("Microsoft YaHei UI", 9)
+                Text = text, Location = new Point(S(left), S(top)),
+                Size = new Size(S(width), S(32)), FlatStyle = FlatStyle.Flat,
+                BackColor = C_Back, ForeColor = C_TextDim, Cursor = Cursors.Hand,
+                Font = new Font("Microsoft YaHei UI", 9), UseVisualStyleBackColor = false
             };
-            btn.FlatAppearance.BorderSize = 0;
-            btn.Click += (s, e) => SwitchView(_viewButtons.FirstOrDefault(kv => kv.Value == s).Key);
-            p.Controls.Add(btn);
-            x += S(105);
-            return btn;
+            button.FlatAppearance.BorderSize = 0;
+            parent.Controls.Add(button);
+            return button;
+        }
+
+        private Button CreateBtn(Panel p, string text, ref int left)
+        {
+            var button = MakeButton(p, text, left, 12, 100);
+            button.Click += (_, _) => SwitchView(_viewButtons.First(kv => kv.Value == button).Key);
+            left += 105;
+            return button;
         }
 
         private void UpdateRealtimeStats()
@@ -294,94 +298,129 @@ namespace LiteMonitor
             var today = TrafficLogger.GetTodayStats();
             _lblTodayUp.Text = MetricUtils.FormatDataSize(today.up);
             _lblTodayDown.Text = MetricUtils.FormatDataSize(today.down);
+            if (_displayDate != DateTime.Today || ++_ticks >= 10)
+            {
+                _ticks = 0;
+                if (_displayDate != DateTime.Today || _displayVersion != TrafficLogger.Version)
+                    LoadGridData(_currentMode);
+            }
+            UpdateNotice();
+        }
+
+        private void UpdateNotice()
+        {
+            var notice = TrafficLogger.Notice;
+            Text = "流量统计中心 (Traffic Statistics)" + (notice.Length > 0 ? " · " + notice : "");
+        }
+
+        private void Highlight(Button button, bool active, Color color)
+        {
+            button.BackColor = active ? color : C_Back;
+            button.ForeColor = active ? Color.White : C_TextDim;
+            button.AccessibleDescription = active ? "当前选择" : null;
         }
 
         private void SwitchView(HistoryViewMode mode)
         {
             _currentMode = mode;
-            foreach (var kv in _viewButtons)
-            {
-                bool active = kv.Key == mode;
-                kv.Value.BackColor = active ? C_Accent : C_Back;
-                kv.Value.ForeColor = active ? Color.White : C_TextDim;
-            }
-            LoadGridData(mode);
+            foreach (var kv in _viewButtons) Highlight(kv.Value, kv.Key == mode, C_Accent);
+            foreach (var kv in _ranges) Highlight(kv.Value, kv.Key == _days, Color.FromArgb(34, 82, 117));
+            LoadGridData(mode, preservePosition: false);
         }
 
-        private void LoadGridData(HistoryViewMode mode)
+        private IEnumerable<TrafficPeriod> DisplayedRows() =>
+            _grid.Rows.Cast<DataGridViewRow>().Select(row => row.Tag).OfType<TrafficPeriod>();
+
+        private void ExportView()
         {
-            _grid.Rows.Clear();
-            var raw = TrafficLogger.Data.History;
-            if (raw == null || raw.Count == 0)
+            // Freeze both the current time window and the visible sort before the modal dialog.
+            var rows = DisplayedRows().ToArray();
+            if (rows.Length == 0) return;
+            using var dialog = new SaveFileDialog
             {
-                _lblListSummary.Text = "暂无历史数据 (No Data)";
-                return;
+                Title = "导出当前流量报表", FileName = FormattableString.Invariant($"Traffic-{_currentMode}-{_displayDate:yyyyMMdd}.csv"),
+                Filter = "CSV 文件 (*.csv)|*.csv", DefaultExt = "csv", AddExtension = true,
+                OverwritePrompt = true, RestoreDirectory = true
+            };
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            try
+            {
+                TrafficReport.Export(dialog.FileName, rows);
+                _detail.Text = $"已导出 {rows.Length} 行 · {Path.GetFileName(dialog.FileName)}";
             }
-
-            var list = AggregateData(raw, mode);
-            long maxTotal = list.Any() ? list.Max(x => x.Total) : 1;
-            if (maxTotal == 0) maxTotal = 1;
-
-            double avg = list.Average(x => x.Total);
-            double threshold = Math.Max(avg * 2.0, 1024.0 * 1024 * 1024);
-
-            long sumUp = 0, sumDown = 0;
-            foreach (var item in list)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
             {
-                int idx = _grid.Rows.Add();
-                var row = _grid.Rows[idx];
+                MessageBox.Show(this, ex.Message, "导出失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
 
-                bool isOutlier = item.Total > threshold;
-                string dateText = item.DateLabel;
+        private static string SizeLabel(decimal value) => MetricUtils.FormatDataSize((double)value);
 
-                // 保留🔥
-                // if (isOutlier) dateText = "🔥 " + dateText; // 根据您之前的截图，这里似乎去掉了火，只留颜色？
-                // 如果您想保留火，请取消上面的注释。
-                // 现在的代码只做高亮颜色处理。
-
-                row.Cells["Date"].Value = dateText;
-                row.Cells["Up"].Value = MetricUtils.FormatDataSize(item.Upload);
-                row.Cells["Down"].Value = MetricUtils.FormatDataSize(item.Download);
-
-
-
-                // ★★★ 修复：将🔥加回 Total 列 ★★★
-                string totalText = MetricUtils.FormatDataSize(item.Total);  
-                if (isOutlier) totalText = "🔥 " + totalText;
-                row.Cells["Total"].Value = totalText;
-
-                if (isOutlier)
+        private void LoadGridData(HistoryViewMode mode, bool preservePosition = true)
+        {
+            string? sort = _grid.SortedColumn?.Name;
+            var direction = _grid.SortOrder == SortOrder.Descending
+                ? ListSortDirection.Descending : ListSortDirection.Ascending;
+            int top = preservePosition ? _grid.FirstDisplayedScrollingRowIndex : -1;
+            var selected = preservePosition
+                ? _grid.SelectedRows.Cast<DataGridViewRow>().Select(r => (r.Tag as TrafficPeriod)?.Label).ToHashSet()
+                : null;
+            _displayDate = DateTime.Today;
+            _ticks = 0;
+            var snapshot = TrafficLogger.Snapshot(out _displayVersion);
+            var list = TrafficReport.Build(snapshot, mode, _displayDate, _days);
+            _export.Enabled = list.Count != 0;
+            _grid.SuspendLayout();
+            try
+            {
+                _grid.Rows.Clear();
+                if (list.Count == 0)
                 {
-                    row.DefaultCellStyle.ForeColor = C_Highlight;
-                    row.Cells["Up"].Style.ForeColor = C_Up;
-                    row.Cells["Down"].Style.ForeColor = C_Down;
+                    _detail.Text = _days == 0 ? "等待第一条流量记录" : "可切换到更长的范围";
+                    _lblListSummary.Text = "所选范围暂无记录 (No data)";
+                    return;
                 }
-
-                // 存入数值供排序和绘图使用
-                row.Tag = new long[] { item.Total, maxTotal, item.Upload, item.Download };
-
-                sumUp += item.Upload;
-                sumDown += item.Download;
+                _peak = list.Max(p => p.Total);
+                decimal threshold = Math.Max(list.Average(p => p.Total) * 2, 1024m * 1024 * 1024);
+                foreach (var item in list)
+                {
+                    var row = _grid.Rows[_grid.Rows.Add()];
+                    row.Tag = item;
+                    row.Cells["Date"].Value = item.Label;
+                    row.Cells["Date"].ToolTipText = FormattableString.Invariant($"{item.FirstDay:yyyy-MM-dd} 至 {item.LastDay:yyyy-MM-dd} · {item.RecordedDays} 天有记录");
+                    row.Cells["Up"].Value = SizeLabel(item.Upload);
+                    row.Cells["Down"].Value = SizeLabel(item.Download);
+                    row.Cells["Total"].Value = SizeLabel(item.Total);
+                    if (item.Total > threshold) row.Cells["Total"].Style.ForeColor = C_Highlight;
+                }
+                if (sort != null) _grid.Sort(_grid.Columns[sort], direction);
+                _grid.ClearSelection();
+                if (selected?.Count > 0)
+                    foreach (DataGridViewRow row in _grid.Rows)
+                        if (row.Tag is TrafficPeriod p && selected.Contains(p.Label)) row.Selected = true;
+                if (top >= 0) _grid.FirstDisplayedScrollingRowIndex = Math.Min(top, list.Count - 1);
+                decimal sumUp = list.Sum(p => p.Upload), sumDown = list.Sum(p => p.Download);
+                string unit = mode == HistoryViewMode.Weekly ? "ISO 周 · " : "";
+                _detail.Text = $"{unit}{list.Sum(p => p.RecordedDays)} 天有记录  /  {list.Count} 行";
+                _lblListSummary.Text = $"合计   ↑ {SizeLabel(sumUp)}     ↓ {SizeLabel(sumDown)}      Σ {SizeLabel(sumUp + sumDown)}";
             }
-
-            _grid.ClearSelection();
-            string modeName = mode switch { HistoryViewMode.Daily => "日", HistoryViewMode.Weekly => "周", HistoryViewMode.Monthly => "月", HistoryViewMode.Quarterly => "季", _ => "年" };
-            _lblListSummary.Text = $"{modeName}视图总计 (View Total):  ↑ {MetricUtils.FormatDataSize(sumUp)}    ↓ {MetricUtils.FormatDataSize(sumDown)}    (Σ {MetricUtils.FormatDataSize(sumUp + sumDown)})";
+            finally { _grid.ResumeLayout(); }
         }
 
-        private void Grid_CellPainting(object sender, DataGridViewCellPaintingEventArgs e)
+        private void Grid_CellPainting(object? sender, DataGridViewCellPaintingEventArgs e)
         {
-            if (e.ColumnIndex == 4 && e.RowIndex >= 0)
+            if (e.ColumnIndex == 4 && e.RowIndex >= 0 && e.Graphics != null)
             {
                 e.Paint(e.CellBounds, DataGridViewPaintParts.All & ~DataGridViewPaintParts.ContentForeground);
                 var row = _grid.Rows[e.RowIndex];
-                if (row.Tag is long[] stats)
+                if (row.Tag is TrafficPeriod stats)
                 {
-                    long total = stats[0], max = stats[1], up = stats[2];
+                    double total = (double)stats.Total, max = (double)_peak, up = (double)stats.Upload;
                     if (max > 0)
                     {
                         Rectangle r = e.CellBounds;
-                        r.Inflate(-10, -10);
+                        r.Inflate(-S(10), -S(10));
+                        if (r.Width <= 0 || r.Height <= 0) { e.Handled = true; return; }
                         using (var brushBg = new SolidBrush(C_BarBg)) e.Graphics.FillRectangle(brushBg, r);
 
                         double sqrtTotal = Math.Sqrt(total);
@@ -393,11 +432,13 @@ namespace LiteMonitor
 
                         if (wTotal > 0)
                         {
-                            float pctUp = total > 0 ? (float)up / total : 0;
+                            float pctUp = total > 0 ? (float)(up / total) : 0;
                             int wUp = (int)(wTotal * pctUp);
                             int wDown = wTotal - wUp;
-                            if (wUp > 0) e.Graphics.FillRectangle(new SolidBrush(C_Up), new Rectangle(r.X, r.Y, wUp, r.Height));
-                            if (wDown > 0) e.Graphics.FillRectangle(new SolidBrush(C_Down), new Rectangle(r.X + wUp, r.Y, wDown, r.Height));
+                            using var upBrush = new SolidBrush(C_Up);
+                            using var downBrush = new SolidBrush(C_Down);
+                            if (wUp > 0) e.Graphics.FillRectangle(upBrush, new Rectangle(r.X, r.Y, wUp, r.Height));
+                            if (wDown > 0) e.Graphics.FillRectangle(downBrush, new Rectangle(r.X + wUp, r.Y, wDown, r.Height));
                         }
                     }
                 }
@@ -405,37 +446,11 @@ namespace LiteMonitor
             }
         }
 
-        private List<DisplayItem> AggregateData(Dictionary<string, DailyRecord> raw, HistoryViewMode mode)
+        protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            var source = raw.Select(x => { DateTime.TryParse(x.Key, out var d); return new { D = d, V = x.Value }; }).Where(x => x.D != DateTime.MinValue).ToList();
-            return source.GroupBy(x => GetKey(x.D, mode))
-                .Select(g => new DisplayItem
-                {
-                    DateLabel = g.Key,
-                    SortDate = g.Max(x => x.D),
-                    Upload = g.Sum(x => x.V.Upload),
-                    Download = g.Sum(x => x.V.Download)
-                })
-                .OrderByDescending(x => x.SortDate).ToList();
-        }
-
-        private string GetKey(DateTime d, HistoryViewMode m) => m switch
-        {
-            HistoryViewMode.Daily => d.ToString("yyyy-MM-dd"),
-            HistoryViewMode.Weekly => $"{d.Year}-W{CultureInfo.CurrentCulture.Calendar.GetWeekOfYear(d, CalendarWeekRule.FirstDay, DayOfWeek.Monday):00}",
-            HistoryViewMode.Monthly => d.ToString("yyyy-MM"),
-            HistoryViewMode.Quarterly => $"{d.Year}-Q{(d.Month - 1) / 3 + 1}",
-            HistoryViewMode.Yearly => d.ToString("yyyy"),
-            _ => d.ToString("yyyy-MM-dd")
-        };
-
-        private class DisplayItem { public string DateLabel; public DateTime SortDate; public long Upload; public long Download; public long Total => Upload + Download; }
-
-        protected override void OnFormClosed(FormClosedEventArgs e) 
-        { 
-            _timer.Stop(); 
+            _timer.Stop();
             _timer.Dispose();
-            base.OnFormClosed(e); 
+            base.OnFormClosed(e);
         }
 
         // 确保窗口在显示时居中

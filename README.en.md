@@ -17,7 +17,15 @@ It supports horizontal/vertical display, multiple languages, theme switching, tr
 ![LiteMonitor Horizontal](./resources/screenshots/overview3.png)
 
 ###  🟢 **New Network Speed Test Feature**
-![LiteMonitor Network Speed Test](./resources/screenshots/overview4.png)  👉 ![LiteMonitor 菜单](./resources/screenshots/overview6.png) ![LiteMonitor 菜单](./resources/screenshots/overview5.png)
+![LiteMonitor Network Speed Test](./resources/screenshots/overview4.png)  👉 ![LiteMonitor menu](./resources/screenshots/overview5.jpg)
+
+### Traffic history in this fork
+
+Choose all history or the last 7, 30 or 90 calendar days including today. The filter applies before grouping. Weeks start on Monday and follow the ISO week year. Hover over the period for recorded days. Sort by a column and export that exact view as a UTF-8 CSV with integer byte counts.
+
+![Weekly report sorted by total traffic using synthetic data](./resources/screenshots/lite-weekly.png)
+
+The tracker keeps valid days when a record is damaged and checks the backup for the affected dates. Run `dotnet run --project tests/Traffic` to exercise recovery, grouping and export using temporary files. The download buttons above point to upstream releases. These changes are in this fork's source.
 
 ###  🟢 **New Theme Editor**
 ![LiteMonitor Theme Editor](./resources/screenshots/overview2.jpg)

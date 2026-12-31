@@ -1,0 +1,5 @@
+# Visual Studio / dotnet build output
+.vs/
+[Bb]in/
+[Oo]bj/
+*.user

@@ -45,7 +45,11 @@ A lightweight and customizable desktop hardware monitoring tool — real-time mo
 ![LiteMonitor 监控历史](./resources/screenshots/overview9.png)
 
 ###  🟢 历史流量统计
-![LiteMonitor 主题编辑器](./resources/screenshots/overview7.png)
+本分支的流量统计可选全部或最近 7、30、90 个自然日，范围含今天。先筛日期再统计，跨年周按 ISO 周归组。鼠标悬停时间段可以查看该行实际记录的首末日与天数。从表头排序后点击「导出 CSV」，文件沿用当前顺序，精确到字节。
+
+![周报按近 90 天的总流量排序，使用合成示例数据](./resources/screenshots/lite-weekly.png)
+
+历史文件损坏时优先保留有效行，只对异常日期尝试用备份补齐。详见[本地数据与恢复](<./使用说明(必读).txt>)。开发者可用 `dotnet run --project tests/Traffic` 在临时目录验证，不启动硬件采集。此处介绍的是本分支源码，页首下载链接仍指向上游发行版。
 
 ###  🟢 网页版监控
 ![LiteMonitor 网页版监控](./resources/screenshots/web.png)
